@@ -407,13 +407,29 @@ class LibraryStore:
                 JOIN document_versions v ON v.document_id=c.document_id AND v.version=c.version
                 WHERE """ + " AND ".join(clauses) + " ORDER BY rank,c.document_id,c.offset LIMIT ?",
                               [*arguments, max(128, limit * 4)]).fetchall()
-            selected = []
-            remaining = char_budget
+            candidates = []
+            needs_rerank = False
             for row in rows:
-                indexed_terms = set((row["title_tokens"] + " " + row["body_tokens"]).split())
-                coverage = len(terms & indexed_terms) / len(terms)
+                # Only the section path is evidence, not the generated character range.
+                path = row["heading"].rpartition("（第 ")[0]
+                heading_hits = terms & query_terms(path) if path != "文档正文" else set()
+                body_hits = terms.intersection(row["body_tokens"].split())
+                title_hits = terms.intersection(row["title_tokens"].split())
+                hits = body_hits | heading_hits
+                coverage = len(hits | title_hits) / len(terms)
                 if coverage < MIN_QUERY_TERM_COVERAGE:
                     continue
+                if heading_hits - body_hits:
+                    needs_rerank = True
+                candidates.append((len(hits), row))
+
+            # A shared document title cannot distinguish sections. Keep BM25 for ties.
+            if needs_rerank:
+                candidates.sort(key=lambda item: item[0], reverse=True)
+
+            selected = []
+            remaining = char_budget
+            for _, row in candidates:
                 if len(row["excerpt"]) > remaining:
                     continue
                 selected.append(Citation(id=row["id"], documentId=row["document_id"], version=row["version"],

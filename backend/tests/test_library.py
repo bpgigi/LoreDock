@@ -179,6 +179,32 @@ def test_markdown_heading_paths_ignore_code_and_chunks_preserve_text(tmp_path):
     assert store.search(["python"], "jsonload", char_budget=1) == []
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_city_in_parent_heading_ranks_the_right_rate_first(tmp_path, reverse):
+    rates = [("北京", 600), ("广州", 550), ("深圳", 570), ("杭州", 500), ("成都", 470),
+             ("南京", 450), ("武汉", 430), ("西安", 410), ("上海", 580)]
+    if reverse:
+        rates.reverse()
+    body = "".join(f"## {city}\n### 出差住宿标准\n每晚 {rate} 元。\n" for city, rate in rates)
+    store = LibraryStore(tmp_path)
+    store.upsert_document(document(title="差旅管理制度", body=body))
+    before = store.path.read_bytes()
+    reopened = LibraryStore(tmp_path)
+    for city, rate in rates:
+        hits = reopened.search(["python"], f"{city}出差住宿标准是多少？")
+        assert hits[0].heading.startswith(f"{city} / ")
+        assert f"每晚 {rate} 元" in hits[0].excerpt
+    assert store.path.read_bytes() == before
+
+
+def test_heading_counts_before_coverage_filter(tmp_path):
+    store = LibraryStore(tmp_path)
+    store.upsert_document(document(title="差旅制度", body="## 上海\n### 住宿标准\n每晚 580 元。\n"))
+    # Three matching body terms alone miss the 35% threshold. 上海 adds one.
+    hits = store.search(["python"], "上海出差住宿标准是多少？")
+    assert len(hits) == 1 and "580 元" in hits[0].excerpt
+
+
 def test_parallel_identical_uploads_only_publish_one_version(tmp_path):
     store = LibraryStore(tmp_path)
     with ThreadPoolExecutor(max_workers=4) as pool:

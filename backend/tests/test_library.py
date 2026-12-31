@@ -180,14 +180,16 @@ def test_markdown_heading_paths_ignore_code_and_chunks_preserve_text(tmp_path):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_city_in_parent_heading_ranks_the_right_rate_first(tmp_path, reverse):
+@pytest.mark.parametrize("title", ["差旅管理制度", "北京和上海差旅制度", "出差住宿标准"],
+                         ids=["generic", "cities-in-title", "topic-in-title"])
+def test_city_in_parent_heading_ranks_the_right_rate_first(tmp_path, reverse, title):
     rates = [("北京", 600), ("广州", 550), ("深圳", 570), ("杭州", 500), ("成都", 470),
              ("南京", 450), ("武汉", 430), ("西安", 410), ("上海", 580)]
     if reverse:
         rates.reverse()
     body = "".join(f"## {city}\n### 出差住宿标准\n每晚 {rate} 元。\n" for city, rate in rates)
     store = LibraryStore(tmp_path)
-    store.upsert_document(document(title="差旅管理制度", body=body))
+    store.upsert_document(document(title=title, body=body))
     before = store.path.read_bytes()
     reopened = LibraryStore(tmp_path)
     for city, rate in rates:
@@ -203,6 +205,60 @@ def test_heading_counts_before_coverage_filter(tmp_path):
     # Three matching body terms alone miss the 35% threshold. 上海 adds one.
     hits = store.search(["python"], "上海出差住宿标准是多少？")
     assert len(hits) == 1 and "580 元" in hits[0].excerpt
+
+
+@pytest.mark.parametrize("parent,section", [
+    ("## 上海\n\n", "### 酒店\n#### 出差住宿标准\n"),
+    ("## 上海出差住宿标准\n", "### 市区\n"),
+], ids=["nested", "topic-in-parent"])
+def test_heading_only_prefers_matching_descendant_within_budget(tmp_path, parent, section):
+    store = LibraryStore(tmp_path)
+    body = parent + section + "每晚 580 元。\n"
+    store.upsert_document(document(title="出差住宿标准", body=body))
+    question = "上海出差住宿标准是多少？"
+    hits = store.search(["python"], question, limit=1)
+    assert "580 元" in hits[0].excerpt
+    short = store.search(["python"], question, char_budget=len(parent))
+    assert [hit.excerpt for hit in short] == [parent]
+
+
+def test_heading_only_never_borrows_an_unrelated_section(tmp_path):
+    store = LibraryStore(tmp_path)
+    body = "## 上海\n### 出差交通补助\n每次 60 元。\n## 上海市外\n### 出差住宿标准\n每晚 500 元。\n"
+    store.upsert_document(document(title="出差住宿标准", body=body))
+    hits = store.search(["python"], "上海出差住宿标准是多少？")
+    assert hits[0].excerpt.strip() == "## 上海"
+
+
+def test_heading_match_preserves_stronger_bm25_result_across_documents(tmp_path):
+    store = LibraryStore(tmp_path)
+    store.upsert_document(document(id="shanghai", title="上海出差住宿标准", body="## 住宿标准\n每晚 580 元。\n"))
+    store.upsert_document(document(id="beijing", title="差旅管理制度", body="## 北京出差\n### 住宿标准\n每晚 600 元。\n"))
+
+    hits = store.search(["python"], "上海出差住宿标准是多少？")
+    assert [hit.documentId for hit in hits] == ["shanghai", "beijing"]
+    assert "每晚 580 元" in hits[0].excerpt
+
+
+@pytest.mark.parametrize("extra", ["含早餐", "含税费"], ids=["breakfast", "tax"])
+def test_heading_reorders_only_matching_slots_in_one_document(tmp_path, extra):
+    store = LibraryStore(tmp_path)
+    body = f"## 北京\n### 出差住宿标准\n每晚 600 元。\n## 上海\n### 出差住宿标准\n每晚 580 元，{extra}。\n"
+    store.upsert_document(document(id="rates", title="差旅制度", body=body))
+    store.upsert_document(document(id="other", title="差旅补充", body="## 广州\n### 出差住宿标准\n每晚 550 元，含税。\n"))
+
+    # BM25 puts the three rates in length order. Guangzhou must keep the middle slot.
+    hits = store.search(["python"], "上海出差住宿标准是多少？")
+    assert [hit.heading.split(" / ")[0] for hit in hits] == ["上海", "广州", "北京"]
+    assert f"580 元，{extra}" in hits[0].excerpt
+
+
+def test_heading_preserves_order_for_different_terms_with_equal_hit_counts(tmp_path):
+    store = LibraryStore(tmp_path)
+    body = "## Redis timeout\n100 ms\n## Redis\n### Cache timeout\nSee the project manual for details.\n## Cache\n"
+    store.upsert_document(document(title="Settings", body=body))
+    hits = store.search(["python"], "redis cache timeout")
+    assert len(hits) == 2 and "100 ms" in hits[0].excerpt
 
 
 def test_parallel_identical_uploads_only_publish_one_version(tmp_path):

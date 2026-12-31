@@ -110,6 +110,33 @@ def _chunks(document: dict) -> list[dict]:
     return chunks
 
 
+def _heading_only(excerpt: str) -> bool:
+    line = excerpt.rstrip()
+    return "\n" not in line and bool(heading_boundaries(line))
+
+
+def _prefer_section_body(candidates, terms: set[str], budget: int) -> None:
+    """Let a matching descendant take the first usable slot of a bare heading."""
+    first = next((i for i, (_, _, row) in enumerate(candidates) if len(row["excerpt"]) <= budget), None)
+    if first is None:
+        return
+    _, path, parent = candidates[first]
+    if not _heading_only(parent["excerpt"]):
+        return
+    for i in range(first + 1, len(candidates)):
+        _, child_path, child = candidates[i]
+        if (child["document_id"] != parent["document_id"] or child["offset"] <= parent["offset"]
+                or not child_path.startswith(path + " / ") or len(child["excerpt"]) > budget
+                or _heading_only(child["excerpt"])):
+            continue
+        # Require evidence in this branch independently of the shared document title.
+        local_hits = terms & query_terms(child_path + "\n" + child["excerpt"])
+        if len(local_hits) / len(terms) < MIN_QUERY_TERM_COVERAGE:
+            continue
+        candidates[first], candidates[i] = candidates[i], candidates[first]
+        return
+
+
 class LibraryStore:
     def __init__(self, data_dir: Path):
         self.directory = Path(data_dir).resolve()
@@ -407,13 +434,34 @@ class LibraryStore:
                 JOIN document_versions v ON v.document_id=c.document_id AND v.version=c.version
                 WHERE """ + " AND ".join(clauses) + " ORDER BY rank,c.document_id,c.offset LIMIT ?",
                               [*arguments, max(128, limit * 4)]).fetchall()
-            selected = []
-            remaining = char_budget
+            candidates = []
+            groups = {}
             for row in rows:
-                indexed_terms = set((row["title_tokens"] + " " + row["body_tokens"]).split())
-                coverage = len(terms & indexed_terms) / len(terms)
+                # Only the section path is evidence, not the generated character range.
+                path = row["heading"].rpartition("（第 ")[0]
+                heading_hits = terms & query_terms(path) if path != "文档正文" else set()
+                indexed_hits = terms.intersection((row["title_tokens"] + " " + row["body_tokens"]).split())
+                coverage = len(indexed_hits | heading_hits) / len(terms)
                 if coverage < MIN_QUERY_TERM_COVERAGE:
                     continue
+                key = (row["document_id"], frozenset(indexed_hits))
+                groups.setdefault(key, []).append(len(candidates))
+                # A city in the shared document title can still distinguish section paths.
+                candidates.append((len(heading_hits), path, row))
+
+            # Reuse each group's original BM25 positions, even when other documents interleave.
+            for positions in groups.values():
+                if len(positions) < 2:
+                    continue
+                group = [candidates[i] for i in positions]
+                group.sort(key=lambda item: item[0], reverse=True)
+                for i, candidate in zip(positions, group):
+                    candidates[i] = candidate
+
+            _prefer_section_body(candidates, terms, char_budget)
+            selected = []
+            remaining = char_budget
+            for _, _, row in candidates:
                 if len(row["excerpt"]) > remaining:
                     continue
                 selected.append(Citation(id=row["id"], documentId=row["document_id"], version=row["version"],
